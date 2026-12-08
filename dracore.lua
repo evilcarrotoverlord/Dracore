@@ -25,7 +25,7 @@
 --   dlib/main.lua       - the main screen: top bar + storage widget.
 --------------------------------------------------------------------
 
-local VERSION = "0.044"
+local VERSION = "0.046"
 
 -- The shared application table: built up as this file loads, then
 -- handed to each dlib module as `dofile("dlib/x.lua")(App)`. Fields
@@ -130,23 +130,32 @@ local SHAPE_STYLES = {
 		outline = colors.white,
 		fill = colors.lime, -- "light green" in CC's palette
 	},
+	["fluxite:battery"] = {
+		shape = "battery",
+		outline = colors.lightGray,
+		fill = colors.lime,
+	},
 }
 
 -- Look at what's currently connected and pick which style to draw
--- the aggregate widget in. Draconic cores take priority if both
--- kinds are present; falls back to the circle style if neither is
--- found (e.g. nothing plugged in yet).
+-- the aggregate widget in. Draconic cores take priority if multiple
+-- kinds are present; falls back to the circle style if none is found.
 local function detectStyle()
 	local sawInduction = false
+	local sawFluxiteBattery = false
 	for _, name in ipairs(peripheral.getNames()) do
 		local pType = peripheral.getType(name)
 		if pType == "draconic_rf_storage" then
 			return SHAPE_STYLES.draconic_rf_storage
 		elseif pType == "inductionPort" then
 			sawInduction = true
+		elseif pType == "fluxite:battery" then
+			sawFluxiteBattery = true
 		end
 	end
-	return sawInduction and SHAPE_STYLES.inductionPort or SHAPE_STYLES.draconic_rf_storage
+	if sawInduction then return SHAPE_STYLES.inductionPort end
+	if sawFluxiteBattery then return SHAPE_STYLES["fluxite:battery"] end
+	return SHAPE_STYLES.draconic_rf_storage
 end
 
 App.SHAPE_STYLES = SHAPE_STYLES
@@ -281,8 +290,9 @@ local state = {
 		}
 	end)(),
 
-	settingsView = "grid", -- "grid" | "theme" | "rendering" | "conduits" | "topbar" | "window" | "storage" | "textscale" | "updatespeed"
+	settingsView = "grid", -- "grid" | "theme" | "rendering" | "conduits" | "topbar" | "window" | "storage" | "textscale" | "updatespeed" | "update"
 	settingsGridPage = { page = 1 },
+	update = { status = "idle", items = {}, err = nil, page = 1 }, -- GitHub version picker state
 	themeSelect = { topbar = { index = 1 }, window = { index = 1 }, storage = { index = 1 }, main = { index = 1 } },
 
 	conduits = loadConduits(),
@@ -318,6 +328,10 @@ local state = {
 	demoMode = false,
 	demoPercentage = 50,
 	demoConduits = nil, -- { i = {...}, o = {...} }, built fresh each time demo mode starts
+
+	-- Set while the updater is running an installer. Suppresses normal
+	-- UI redraws so installer output isn't painted over, then reboots.
+	updateRunning = false,
 }
 
 local function saveConduitsNow()
@@ -641,12 +655,14 @@ local function main()
 	local function inputLoop()
 		while true do
 			local event, a, b, c = os.pullEvent()
+			local handledInput = false
 
 			if event == "monitor_touch" then
 				for _, s in ipairs(screens) do
 					if s.isMonitor and s.name == a then
 						handleTouch(s, b, c)
 						dirty = true
+						handledInput = true
 						break
 					end
 				end
@@ -659,6 +675,7 @@ local function main()
 					if not s.isMonitor then
 						handleTouch(s, b, c)
 						dirty = true
+						handledInput = true
 						break
 					end
 				end
@@ -676,17 +693,21 @@ local function main()
 			elseif event == "char" and App.textEntry then
 				App.textEntry.value = App.textEntry.value .. a
 				dirty = true
+				handledInput = true
 
 			elseif event == "key" and App.textEntry then
 				if a == keys.backspace then
 					App.textEntry.value = App.textEntry.value:sub(1, -2)
 					dirty = true
+					handledInput = true
 				elseif a == keys.enter or a == keys.numPadEnter then
 					confirmTextEntry()
 					dirty = true
+					handledInput = true
 				elseif a == keys.escape then
 					cancelTextEntry()
 					dirty = true
+					handledInput = true
 				end
 
 			-- Demo mode's fill-percentage preview: left/right for a
@@ -698,28 +719,45 @@ local function main()
 				if a == keys.left then
 					state.demoPercentage = math.max(0, state.demoPercentage - 1)
 					dirty = true
+					handledInput = true
 				elseif a == keys.right then
 					state.demoPercentage = math.min(100, state.demoPercentage + 1)
 					dirty = true
+					handledInput = true
 				elseif a == keys.down then
 					state.demoPercentage = math.max(0, state.demoPercentage - 0.01)
 					dirty = true
+					handledInput = true
 				elseif a == keys.up then
 					state.demoPercentage = math.min(100, state.demoPercentage + 0.01)
 					dirty = true
+					handledInput = true
 				end
+			end
+
+			-- Redraw immediately on user input so menu clicks feel instant,
+			-- instead of waiting for renderLoop's sleep tick.
+			if handledInput and dirty and not state.updateRunning then
+				redraw()
+				dirty = false
 			end
 		end
 	end
 
 	local function renderLoop()
 		while true do
-			if pollIfDue() then dirty = true end
-			if dirty then
-				redraw()
-				dirty = false
+			if state.updateRunning then
+				-- Installer/update is running (possibly in inputLoop action).
+				-- Don't redraw over installer output.
+				sleep(0.2)
+			else
+				if pollIfDue() then dirty = true end
+				if dirty then
+					redraw()
+					dirty = false
+				end
+				sleep(0.05) -- short tick: keeps redraws snappy without busy-looping
 			end
-			sleep(0.05) -- short tick: keeps redraws snappy without busy-looping
 		end
 	end
 

@@ -494,9 +494,20 @@ end
 -- limited, blends in = unlimited/unlinked), and the live rate. Row
 -- background is gray, or light gray if the conduit's own color is
 -- gray, so the name text doesn't vanish into it.
+local function isCombinedDeviceName(name)
+	local isMeter, isGate = false, false
+	for _, n in ipairs(energy.getMeterNames()) do if n == name then isMeter = true break end end
+	for _, n in ipairs(energy.getFlowGateNames()) do if n == name then isGate = true break end end
+	return isMeter and isGate
+end
+
 local function gateIndicatorColor(c, rowBg)
-	if not c.flowGateName then return rowBg end
-	local status = energy.getFlowGateStatus(c.flowGateName)
+	local gateName = c.flowGateName
+	if not gateName and c.meterName and isCombinedDeviceName(c.meterName) then
+		gateName = c.meterName
+	end
+	if not gateName then return rowBg end
+	local status = energy.getFlowGateStatus(gateName)
 	if not status or not status.enabled then
 		return rowBg -- unlimited (or gone) -> blends into the row
 	end
@@ -759,8 +770,18 @@ local function drawConduitDetailView(ctx, win, geom)
 	end, 8, 2, c.color, c.color, fullW)
 	row = row + 2
 
-	if c.flowGateName then
-		local status = energy.getFlowGateStatus(c.flowGateName)
+	-- A fluxite fluxmeter is a single block that acts as both meter and
+	-- gate. Support that both as an explicit link (flowGateName == meterName)
+	-- and as an implicit built-in (meter exists as a flow gate).
+	local gateName = c.flowGateName
+	local builtInGate = false
+	if not gateName and c.meterName and energy.getFlowGateStatus(c.meterName) then
+		gateName = c.meterName
+		builtInGate = true
+	end
+
+	if gateName then
+		local status = energy.getFlowGateStatus(gateName)
 		local statusText
 		if not status then
 			statusText = "disconnected"
@@ -775,33 +796,35 @@ local function drawConduitDetailView(ctx, win, geom)
 		end
 		win.setCursorPos(2, row)
 		win.setTextColor(colors.lightGray)
-		win.write("Gate: " .. c.flowGateName .. "  ")
+		win.write("Gate: " .. gateName .. "  ")
 		win.setTextColor(colors.white)
 		win.write("(" .. statusText .. ")")
 		row = row + 2
 
 		local halfW = math.floor((fullW - 1) / 2)
 		drawButton(ctx, win, geom, 2, row, halfW, "Stop", colors.red, colors.white, function()
-			energy.setFlowLimitByName(c.flowGateName, 0)
+			energy.setFlowLimitByName(gateName, 0)
 		end)
 		drawButton(ctx, win, geom, 2 + halfW + 1, row, fullW - halfW - 1, "Unlimited", colors.lime, colors.black, function()
-			energy.clearFlowLimitByName(c.flowGateName)
+			energy.clearFlowLimitByName(gateName)
 		end)
 		row = row + 2
 
 		drawButton(ctx, win, geom, 2, row, fullW, "Set Limit", colors.cyan, colors.black, function()
 			startTextEntry("Limit (RF/t)", "", true, function(value)
-				energy.setFlowLimitByName(c.flowGateName, value)
+				energy.setFlowLimitByName(gateName, value)
 			end)
 		end)
 		row = row + 1
 
-		drawButton(ctx, win, geom, 2, row, fullW, "Unlink Gate", colors.orange, colors.black, function()
-			energy.clearFlowLimitByName(c.flowGateName)
-			c.flowGateName = nil
-			saveConduitsNow()
-		end)
-		row = row + 1
+		if not builtInGate then
+			drawButton(ctx, win, geom, 2, row, fullW, "Unlink Gate", colors.orange, colors.black, function()
+				energy.clearFlowLimitByName(c.flowGateName)
+				c.flowGateName = nil
+				saveConduitsNow()
+			end)
+			row = row + 1
+		end
 	else
 		drawButton(ctx, win, geom, 2, row, fullW, "Link Flow Gate", colors.cyan, colors.black, function()
 			state.conduitView = "linkGate"
@@ -811,8 +834,9 @@ local function drawConduitDetailView(ctx, win, geom)
 	end
 
 	drawButton(ctx, win, geom, 2, row, fullW, "Delete Conduit", colors.red, colors.white, function()
-		if c.flowGateName then
-			energy.clearFlowLimitByName(c.flowGateName)
+		local linkedGate = c.flowGateName or (builtInGate and gateName) or nil
+		if linkedGate then
+			energy.clearFlowLimitByName(linkedGate)
 		end
 		table.remove(state.conduits, idx)
 		saveConduitsNow()
@@ -883,7 +907,9 @@ local function drawWizardMeterStep(ctx, win, geom)
 		end, function()
 			state.wizard = nil -- backing out of naming abandons the wizard
 		end)
-	end, "No unused energy meters found")
+	end, "No unused energy meters found", function(name)
+		return isCombinedDeviceName(name) and "meter+gate" or nil
+	end)
 end
 
 local function drawWizardColorStep(ctx, win, geom)
@@ -896,8 +922,15 @@ local function drawWizardColorStep(ctx, win, geom)
 	local gridX = math.max(2, geom.ow - (2 * 3) - 2) -- right side of the panel
 	drawColorGrid(ctx, win, geom, gridX, 6, function(c)
 		state.wizard.color = c
-		state.wizard.step = "gate"
-		pickListPage.page = 1
+		local meterName = state.wizard and state.wizard.meterName or nil
+		if meterName and isCombinedDeviceName(meterName) then
+			-- Fluxite fluxmeter (and any similar device) is both meter and gate.
+			state.wizard.flowGateName = meterName
+			finishWizard()
+		else
+			state.wizard.step = "gate"
+			pickListPage.page = 1
+		end
 	end)
 end
 
@@ -911,11 +944,20 @@ local function drawWizardGateStep(ctx, win, geom)
 	win.write(title)
 
 	local available = withoutClaimed(energy.getFlowGateNames(), findConduitByFlowGate)
+	local meterName = state.wizard and state.wizard.meterName or nil
+	local filtered = {}
+	for _, name in ipairs(available) do
+		-- A combined fluxmeter is already the same device as the meter;
+		-- linking it as a separate gate step would be redundant.
+		if not (meterName and name == meterName and isCombinedDeviceName(name)) then
+			table.insert(filtered, name)
+		end
+	end
 
-	drawPickList(ctx, win, geom, available, 6, geom.oh - 1, function(name)
+	drawPickList(ctx, win, geom, filtered, 6, geom.oh - 1, function(name)
 		state.wizard.flowGateName = name
 		finishWizard()
-	end, "No unused flow gates found")
+	end, "No unused flow gates found (Skip if meter is a combined fluxmeter)")
 end
 
 
@@ -1177,6 +1219,186 @@ local function drawRenderingMenu(ctx, win, geom)
 end
 
 --------------------------------------------------------------------
+-- Update menu - list GitHub tags/versions and run installer.lua
+--------------------------------------------------------------------
+local UPDATE_REPO = "evilcarrotoverlord/Dracore"
+
+local function httpGet(url, headers)
+	if not http or not http.get then return nil, "HTTP API is disabled" end
+	local ok, resOrErr = pcall(function()
+		return http.get({ url = url, headers = headers, redirect = true })
+	end)
+	local res = ok and resOrErr or nil
+	if not res then
+		-- fallback for CC variants that take (url, headers)
+		local ok2, res2, err2 = pcall(http.get, url, headers)
+		if ok2 and res2 then
+			res = res2
+		else
+			return nil, (not ok and tostring(resOrErr)) or tostring(err2 or "request failed")
+		end
+	end
+	if type(res) == "string" then
+		return nil, res
+	end
+	if not res or not res.readAll then
+		return nil, "no response"
+	end
+	return res, nil
+end
+
+local function fetchGitHubVersions()
+	local url = "https://api.github.com/repos/" .. UPDATE_REPO .. "/tags?per_page=30"
+	local res, err = httpGet(url, { ["User-Agent"] = "Dracore-Updater", ["Accept"] = "application/vnd.github+json" })
+	if not res then return nil, err end
+	local body = res.readAll()
+	res.close()
+	local okJson, data = pcall(textutils.unserialiseJSON, body)
+	if not okJson or type(data) ~= "table" then
+		return nil, "failed to parse GitHub response"
+	end
+	local out = {}
+	for _, item in ipairs(data) do
+		if type(item) == "table" and type(item.name) == "string" then
+			table.insert(out, item.name)
+		end
+	end
+	if #out == 0 then return nil, "no versions found" end
+	return out, nil
+end
+
+local function installerUrlFor(version)
+	-- Expected release asset URL, e.g. .../releases/download/0.44/installer.lua
+	return string.format("https://github.com/%s/releases/download/%s/installer.lua", UPDATE_REPO, tostring(version))
+end
+
+local function runInstaller(version)
+	-- Leave the UI and run the installer directly from the release asset URL (no local file).
+	state.updateRunning = true
+	if term and term.setBackgroundColor then
+		term.setBackgroundColor(colors.black)
+		term.setTextColor(colors.white)
+		term.clear()
+		term.setCursorPos(1, 1)
+	end
+	print("Dracore updater")
+	print("Selected version: " .. tostring(version))
+
+	local url = installerUrlFor(version)
+	print("Running installer from GitHub...")
+	print("URL: " .. url)
+
+	local ran = false
+	local installerErr = nil
+	if shell and shell.run then
+		local okRun, result = pcall(shell.run, "wget", "run", url, tostring(version))
+		if okRun and result == true then
+			ran = true
+		elseif okRun then
+			installerErr = "wget run failed"
+		else
+			installerErr = tostring(result)
+		end
+	end
+
+	-- Fallback: fetch and execute in-memory (still no file written).
+	if not ran then
+		local res, err = httpGet(url, { ["User-Agent"] = "Dracore-Updater" })
+		if res then
+			local body = res.readAll()
+			res.close()
+			local fn, loadErr = load(body, "=installer", "t", _ENV)
+			if not fn and loadstring then fn, loadErr = loadstring(body, "=installer") end
+			if not fn then
+				print("Failed to load installer: " .. tostring(loadErr))
+				state.updateRunning = false
+				return
+			end
+			local okRun, runErr = pcall(fn, tostring(version))
+			if not okRun then
+				print("Installer error: " .. tostring(runErr))
+				state.updateRunning = false
+				return
+			end
+			ran = true
+		else
+			print("Failed to fetch: " .. tostring(err))
+		end
+	end
+
+	if not ran then
+		print("Could not run installer for version " .. tostring(version))
+		if installerErr then print(tostring(installerErr)) end
+		state.updateRunning = false
+		return
+	end
+
+	print("Install complete. Rebooting...")
+	sleep(1)
+	os.reboot()
+end
+
+local function openUpdateMenu()
+	state.settingsView = "update"
+	state.update.status = "loading"
+	state.update.items = {}
+	state.update.err = nil
+	state.update.page = 1
+	local items, err = fetchGitHubVersions()
+	if items then
+		state.update.status = "ready"
+		state.update.items = items
+	else
+		state.update.status = "error"
+		state.update.err = err or "unknown error"
+	end
+end
+
+local function drawUpdateMenu(ctx, win, geom)
+	local title = "Update"
+	local col = math.max(1, math.floor((geom.ow - #title) / 2) + 1)
+	win.setCursorPos(col, 4)
+	win.setTextColor(colors.yellow)
+	win.write(title)
+
+	win.setCursorPos(2, 6)
+	win.setTextColor(colors.lightGray)
+	win.write("Current: v" .. tostring(App.VERSION or "?"))
+
+	if state.update.status == "loading" then
+		win.setCursorPos(2, 8)
+		win.setTextColor(colors.white)
+		win.write("Loading versions from GitHub...")
+		return
+	end
+
+	if state.update.status == "error" then
+		win.setCursorPos(2, 8)
+		win.setTextColor(colors.red)
+		win.write("Could not load versions")
+		win.setCursorPos(2, 9)
+		win.setTextColor(colors.lightGray)
+		local err = tostring(state.update.err or "unknown error")
+		win.write(err:sub(1, math.max(1, geom.ow - 2)))
+		drawButton(ctx, win, geom, 2, 11, 12, "Retry", colors.cyan, colors.black, function()
+			openUpdateMenu()
+		end)
+		return
+	end
+
+	win.setCursorPos(2, 7)
+	win.setTextColor(colors.lightGray)
+	win.write("Select a version to install:")
+
+	-- Reuse pick-list pagination via its own page state.
+	pickListPage.page = state.update.page or 1
+	drawPickList(ctx, win, geom, state.update.items or {}, 9, geom.oh - 1, function(name)
+		runInstaller(name)
+	end, "No versions found")
+	state.update.page = pickListPage.page or 1
+end
+
+--------------------------------------------------------------------
 -- Settings grid - top-level chooser: Theme, Rendering, Conduits,
 -- Conduit Display.
 --------------------------------------------------------------------
@@ -1195,6 +1417,7 @@ local SETTINGS_ITEMS = {
 			closeOptions()
 		end,
 	},
+	{ label = "Update", action = function() openUpdateMenu() end },
 }
 
 local function drawSettingsGrid(ctx, win, geom)
@@ -1210,6 +1433,8 @@ local function drawSettingsTab(ctx, win, geom)
 		drawThemeMenu(ctx, win, geom)
 	elseif state.settingsView == "rendering" then
 		drawRenderingMenu(ctx, win, geom)
+	elseif state.settingsView == "update" then
+		drawUpdateMenu(ctx, win, geom)
 	else
 		drawSettingsGrid(ctx, win, geom)
 	end
@@ -1221,7 +1446,7 @@ end
 local function optionsBackAction()
 	if App.textEntry then return nil end -- text entry has no back of its own
 
-	if state.settingsView == "theme" or state.settingsView == "rendering" then
+	if state.settingsView == "theme" or state.settingsView == "rendering" or state.settingsView == "update" then
 		return "Back", function() state.settingsView = "grid" end
 	end
 

@@ -29,6 +29,11 @@ local history = {
 -- event too.
 local meterRates = {}
 
+-- Cached aggregate throughput (RF/t), updated by energy.update().
+-- Kept cached for the same reason as meterRates: avoids live peripheral
+-- polling during redraws, which makes UI/input feel laggy.
+local throughput = { input = 0, output = 0, net = 0 }
+
 --------------------------------------------------------------------
 -- Peripheral wrapping
 --
@@ -70,6 +75,69 @@ local function wrapInductionPort(name)
 	}
 end
 
+local function wrapFluxiteBattery(name)
+	return {
+		poll = function()
+			local ok, data = pcall(peripheral.call, name, "getNetwork")
+			if not ok or type(data) ~= "table" then return nil end
+			local stored = tonumber(data.stored) or 0
+			local max = tonumber(data.capacity) or 0
+			return { stored = stored, max = max, input = 0, output = 0 }
+		end,
+	}
+end
+
+-- Fluxite fluxmeter (fluxite:fluxmeter) is a combined meter + flow gate.
+-- Adapt its API to the same method surface the rest of this module expects,
+-- so it can be registered as both a meter and a flow gate under one name.
+local function wrapFluxmeter(name)
+	local p = peripheral.wrap(name)
+	if not p then return nil end
+
+	local function readLimit()
+		local data = p.getLimit()
+		if type(data) == "table" then return data end
+		return {}
+	end
+
+	local function readThroughput()
+		local data = p.getThroughput()
+		if type(data) == "table" then
+			local n = tonumber(data.throughput)
+			if n == nil then n = tonumber(data.value) end
+			return n or 0
+		end
+		return tonumber(data) or 0
+	end
+
+	return {
+		getEnergyRate = function()
+			return readThroughput()
+		end,
+		getOverrideEnabled = function()
+			return readLimit().enabled == true
+		end,
+		getFlowOverride = function()
+			return readLimit().limit
+		end,
+		getFlow = function()
+			return readThroughput()
+		end,
+		setOverrideEnabled = function(enabled)
+			if type(p.setLimitEnabled) == "function" then
+				return p.setLimitEnabled(enabled)
+			end
+			local cur = readLimit().enabled == true
+			if cur ~= enabled and type(p.toggleLimit) == "function" then
+				return p.toggleLimit()
+			end
+		end,
+		setFlowOverride = function(limit)
+			return p.setLimit(limit)
+		end,
+	}
+end
+
 --- Scans and wraps all available energy peripherals.
 function energy.init()
 	stores = {}
@@ -84,10 +152,19 @@ function energy.init()
 			table.insert(stores, wrapDraconicStorage(name))
 		elseif pType == "inductionPort" then
 			table.insert(stores, wrapInductionPort(name))
+		elseif pType == "fluxite:battery" then
+			table.insert(stores, wrapFluxiteBattery(name))
 		elseif pType == "energymeter" then
 			table.insert(meters, { name = name, peripheral = peripheral.wrap(name) })
 		elseif pType == "flow_gate" then
 			table.insert(flowGates, { name = name, peripheral = peripheral.wrap(name) })
+		elseif pType == "fluxite:fluxmeter" then
+			local flux = wrapFluxmeter(name)
+			if flux then
+				-- One physical block acts as both a meter and a flow gate.
+				table.insert(meters, { name = name, peripheral = flux })
+				table.insert(flowGates, { name = name, peripheral = flux })
+			end
 		end
 	end
 
@@ -99,12 +176,15 @@ end
 -- peripherals - see the `meterRates` comment above.
 function energy.update()
 	local totalStored, totalMax = 0, 0
+	local totalIn, totalOut = 0, 0
 
 	for _, store in ipairs(stores) do
 		local snapshot = store.poll()
 		if snapshot then
 			totalStored = totalStored + snapshot.stored
 			totalMax = totalMax + snapshot.max
+			totalIn = totalIn + (snapshot.input or 0)
+			totalOut = totalOut + (snapshot.output or 0)
 		end
 	end
 
@@ -121,6 +201,9 @@ function energy.update()
 	end
 	history.stored = totalStored
 	history.maxStored = totalMax
+	throughput.input = totalIn
+	throughput.output = totalOut
+	throughput.net = totalIn - totalOut
 end
 
 --- Get aggregate storage metrics.
@@ -136,19 +219,7 @@ end
 --- Get storage throughput (RF/t).
 -- @return table { input, output, net }
 function energy.getStorageThroughput()
-	local input, output = 0, 0
-	for _, store in ipairs(stores) do
-		local snapshot = store.poll()
-		if snapshot then
-			input = input + snapshot.input
-			output = output + snapshot.output
-		end
-	end
-	return {
-		input = input,
-		output = output,
-		net = input - output,
-	}
+	return throughput
 end
 
 --------------------------------------------------------------------
